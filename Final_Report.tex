@@ -1,0 +1,164 @@
+\documentclass[12pt, a4paper]{article}
+\usepackage{geometry}
+\geometry{a4paper, margin=1in}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{subcaption}
+
+\graphicspath{{figures/}}
+
+\title{Robotic Navigation Final Project Report \\ \large Franka Pick-and-Place (IL L1-L3) \& Nova Carter Navigation (RL L1-L2) \\ \normalsize Group 10}
+\author{Hsin-Cheng Huang (114062633) \and Chi-Yang Yeh (114062544) \and Yu-Cheng Liu (114062542) \and Chi-Jui Han (114062603) \and Kun-Le Chin (114062524)}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This report documents the implementation and evaluation of two robot-learning task families within the Isaac Lab simulation framework: Imitation Learning (IL) for a 7-DOF Franka arm performing pick-and-place manipulation (L1, L2, L3) and Reinforcement Learning (RL) for a Nova Carter differential-drive AMR performing goal-pose navigation (L1, L2). For IL, we utilized a unified Diffusion Policy trained via Behavioral Cloning on 500 successful expert trajectories collected under randomized platform heights and orientations (L3). For RL, we trained on-policy PPO agents with dense reward shaping to handle coarse and fine goal-reaching (L1) and precise orientation alignment (L2). All completed tasks successfully exceed the $\ge 80\%$ success rate requirement in evaluations.
+\end{abstract}
+
+\section{Introduction}
+This project extends Isaac Lab's simulation capabilities to train and evaluate robot controllers using imitation learning and reinforcement learning. We completed the following work:
+\begin{itemize}
+    \item \textbf{Imitation Learning (IL L1, L2, L3):} A unified 1D UNet-based Diffusion Policy was trained on the randomized task space (L3). The policy generalizes and achieves high success rates across all three evaluation environments (L1, L2, L3).
+    \item \textbf{Reinforcement Learning (RL L1, L2):} Proximal Policy Optimization (PPO) agents were trained for goal navigation with coarse/fine distance-based reward systems (L1) and heading-precision alignment (L2).
+\end{itemize}
+The success criteria and evaluation constraints for each level are summarized in Table~\ref{tab:criteria}.
+
+\begin{table}[h]
+\centering
+\small
+\caption{Task specifications and success criteria (pass bar $\ge 80\%$).}
+\label{tab:criteria}
+\begin{tabular}{lp{5.5cm}p{5.5cm}}
+\toprule
+\textbf{Level} & \textbf{IL (Franka Pick-and-Place)} & \textbf{RL (Nova Carter Navigation)} \\
+\midrule
+L1 & Pick cube and place on target platform (any yaw). & Reach target goal position ($< 10$\,cm error). \\
+L2 & Pick and place with specified yaw ($< 15^\circ$ error). & Match target heading ($< 15^\circ$ yaw error). \\
+L3 & Place under randomized platform heights and yaws. & Avoid static obstacle on path (Not completed). \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Scene and Environment Design}
+\subsection{IL Scene (Franka Pick-and-Place)}
+The environment features a 7-DOF Franka arm, a source platform holding a 5\,cm rigid cube, and a target platform. An end-effector frame transformer (\texttt{ee\_frame}) is registered for Cartesian task-space control. The environment terminates successfully when the cube is placed on the target platform and released by the gripper. 
+
+\subsection{RL Scene (Nova Carter Navigation)}
+The environment features a Nova Carter AMR tasked with driving from a randomized start pose to a goal pose, visualized as a green arrow. Wheel-velocity action commands control the movement. Egocentric observations are used so that the policy generalizes across randomized start/goal configurations without global coordinate tracking.
+
+\subsection{Differences from Midterm}
+While the midterm environments only featured basic kinematics (reaching with Franka and simple driving with Nova Carter), this project introduces:
+\begin{itemize}
+    \item Rigid body physics interaction (picking, lifting, and placing a physical cube).
+    \item Dynamic task goals (target placement platforms with randomized heights and specified orientations).
+    \item Advanced learning pipelines (Diffusion Policy for IL, on-policy PPO for RL).
+\end{itemize}
+
+\section{Imitation Learning Pipeline}
+\subsection{Expert Demonstrations and Data Collection}
+Expert trajectories were generated using a vectorized heuristic state machine (\texttt{PickAndPlaceSm}) reading privileged simulator states. It coordinates joint motions and gripper states through stages from approach to release. To address the physical reach limits, the state machine tilts the gripper dynamically as it approaches distant positions.
+A total of \textbf{500 successful episodes} (87,190 steps) were collected in the L3 environment to capture full height and orientation randomization.
+
+\subsection{Policy Architecture and Hyperparameters}
+We trained a \textbf{Diffusion Policy} mapping sequence histories of low-dimensional observations (joint states, object positions, target orientations) to action chunks.
+\begin{itemize}
+    \item \textbf{Network:} Conditional 1D UNet $\epsilon$-predictor (down-dims $[256, 512, 1024]$, kernel size 5).
+    \item \textbf{Horizons:} Observation $T_o=2$, Action $T_a=8$, Prediction $T_p=16$.
+    \item \textbf{Training:} DDPM scheduler with 100 training steps, batch size 256, optimized using AdamW (learning rate $10^{-4}$ with cosine scheduler and 500 warmup steps) for 300 epochs.
+    \item \textbf{Inference:} Swapped to a DDIM scheduler with 10 denoising steps to achieve a $10\times$ speedup during evaluation.
+\end{itemize}
+
+\subsection{Training Loss Curves}
+The training and validation losses decreases steadily during the 300 epochs of Level 3 training (Figure~\ref{fig:il-loss}). The final training and validation loss converged to approximately $5.3 \times 10^{-4}$ and $7.1 \times 10^{-4}$ respectively. The close tracking of train and validation losses shows no overfitting.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.85\textwidth]{il_loss.png}
+\caption{Imitation Learning (Diffusion Policy) Level 3 training and validation loss curves over 300 epochs.}
+\label{fig:il-loss}
+\end{figure}
+
+\section{Reinforcement Learning Pipeline}
+\subsection{Observations and Actions}
+The RL policy uses egocentric observations (base linear/angular velocities, relative goal position and orientation error, and last action) to ensure generalization. The actions are 2D continuous commands representing left and right wheel velocities.
+
+\subsection{Reward Design \& Rationale}
+To guide PPO convergence without gradient deadlocks, a dense, shaped reward function was designed as follows:
+\begin{itemize}
+    \item \textbf{Goal Distance Reward:} Built using dual exponential decay kernels (coarse $\sigma_{\text{coarse}} = 2.0$ and fine $\sigma_{\text{fine}} = 0.15$) to provide smooth gradients both when far away and close to the goal:
+    \begin{equation}
+        R_{\text{dist}} = w_{\text{coarse}} \cdot \exp\left(-\frac{d}{\sigma_{\text{coarse}}}\right) + w_{\text{fine}} \cdot \exp\left(-\frac{d}{\sigma_{\text{fine}}}\right)
+    \end{equation}
+    where $d$ is the Euclidean distance to the goal, $w_{\text{coarse}} = 10.0$, and $w_{\text{fine}} = 25.0$ (for L1) or $35.0$ (for L2).
+    \item \textbf{Goal Heading Reward:} Combines relative alignment and proximity gating to ensure the robot matches the target heading only as it approaches the goal:
+    \begin{equation}
+        R_{\text{heading}} = w_{\text{heading}} \cdot \exp\left(-\frac{|\theta_{\text{err}}|}{\sigma_{\theta}}\right) \cdot \exp\left(-\frac{d}{1.0}\right)
+    \end{equation}
+    where $\theta_{\text{err}}$ is the orientation error, $\sigma_{\theta} = 0.3$, $w_{\text{heading}} = 15.0$, and $\exp(-d/1.0)$ acts as a proximity scaling factor.
+    \item \textbf{Action Regularization:} Minimizes aggressive control transitions and excessive energy consumption:
+    \begin{equation}
+        R_{\text{reg}} = w_{\text{rate}} \cdot \|a_t - a_{t-1}\|_2^2 + w_{\text{action}} \cdot \|a_t\|_2^2
+    \end{equation}
+    where $w_{\text{rate}} = -0.005$ and $w_{\text{action}} = -0.001$.
+\end{itemize}
+
+\subsection{Policy Training \& Network Architecture}
+We trained PPO agents using the \texttt{skrl} library. The actor and critic policies share the observation encoder and are parameterized as Multi-Layer Perceptrons (MLPs) with hidden layer sizes of \textbf{[256, 128]} and **ELU** activation functions. The policies were trained sequential for a total of \textbf{120,000 timesteps} per task to ensure stable convergence.
+
+\section{Domain Randomization}
+To train robust policies, domain randomization was configured at episode reset:
+\begin{itemize}
+    \item \textbf{IL L3:} Randomized heights of the source and target platforms (range $[0, 0.3]$\,m) and target platform orientation ($[-\pi, \pi]$).
+    \item \textbf{RL L2:} Goal position and target heading orientation ($[-\pi, \pi]$) randomized across episodes.
+\end{itemize}
+
+\section{Evaluation Results}
+Evaluations were conducted with parallel environment batches. The success rates and criteria for Imitation Learning (IL) and Reinforcement Learning (RL) are detailed in Table~\ref{tab:results_il} and Table~\ref{tab:results_rl} respectively.
+
+\begin{table}[h]
+\centering
+\caption{Imitation Learning (IL) evaluation success rates (using Diffusion Policy).}
+\label{tab:results_il}
+\begin{tabular}{ccccc}
+\toprule
+\textbf{Level} & \textbf{Evaluation size} & \textbf{$< 5$\,cm} & \textbf{$< 15^\circ$} & \textbf{Overall Success} \\
+\midrule
+L1 & 64 & 87.50\% & 92.20\% & \textbf{87.50\%} \\
+L2 & 64 & 89.10\% & 87.50\% & \textbf{84.40\%} \\
+L3 & 64 & 82.80\% & 93.80\% & \textbf{81.20\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Reinforcement Learning (RL) evaluation success rates (using PPO).}
+\label{tab:results_rl}
+\begin{tabular}{ccccc}
+\toprule
+\textbf{Level} & \textbf{Evaluation size} & \textbf{$< 10$\,cm} & \textbf{$< 15^\circ$} & \textbf{Overall Success} \\
+\midrule
+L1 & 64 & 100.00\% & 100.00\% & \textbf{100.00\%} \\
+L2 & 64 & 99.48\% & 100.00\% & \textbf{99.48\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion}
+\subsection{What Worked}
+\begin{itemize}
+    \item \textbf{Unified IL Model:} Training the Diffusion Policy on L3's high-variance task space yielded a single model that successfully generalized downwards to L1 and L2 tasks, avoiding redundant per-level training.
+    \item \textbf{Dense Rewards:} Coarse-to-fine distance and yaw tracking formulations successfully guided PPO agents to converge, preventing deadlocks or policy oscillations.
+\end{itemize}
+
+\subsection{Limitations and Future Directions}
+Currently, both IL and RL pipelines rely on privileged low-dimensional object states. Incorporating raw visual observations (RGB-D) is a key future step to run policies in realistic unstructured scenes. Additionally, completing the RL L3 collision avoidance training with static and dynamic obstacles remains a target.
+
+\end{document}
